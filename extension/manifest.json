@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "IDMAN Open",
+  "version": "0.1.0",
+  "description": "Send browser downloads to the IDMAN Open native app automatically.",
+  "permissions": ["downloads", "nativeMessaging", "cookies", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "IDMAN Open",
+    "default_popup": "popup.html"
+  }
+}

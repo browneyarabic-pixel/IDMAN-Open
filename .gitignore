@@ -1,0 +1,27 @@
+# Reference binaries / build output / downloads — never commit
+*.exe
+*.dll
+*.msi
+*.zip
+*.part
+*.part0
+*.part1
+*.part2
+*.part3
+.idman/
+IDMAN-Open/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local host install artefacts
+*.log
+
+# OS / editor noise
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
