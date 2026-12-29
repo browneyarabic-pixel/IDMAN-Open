@@ -21,6 +21,24 @@ LABELS = {"starting": "Connecting", "downloading": "Downloading", "merging": "Jo
           "paused": "Paused", "cancelled": "Cancelled", "done": "Completed", "error": "Failed", "stopped": "Stopped"}
 
 
+def recycle(path):
+    """Move a file to the Windows Recycle Bin. True on success."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    class Op(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", ctypes.c_void_p),
+                    ("pTo", ctypes.c_void_p), ("fFlags", wintypes.WORD), ("aborted", wintypes.BOOL),
+                    ("mappings", ctypes.c_void_p), ("title", ctypes.c_void_p)]
+
+    source = ctypes.create_unicode_buffer(str(path) + "\0")  # needs a double NUL
+    # delete | allow undo, no confirmation, silent, but warn if it cannot be recycled
+    op = Op(None, 3, ctypes.addressof(source), None, 0x40 | 0x10 | 0x4 | 0x4000, False, None, None)
+    return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0 and not op.aborted
+
+
 def size_text(n):
     for unit in ("B", "KB", "MB"):
         if n < 1024:
@@ -36,12 +54,13 @@ def time_text(seconds):
 
 
 class Window:
-    COLUMNS = (("file", "File", 300), ("state", "Status", 100), ("pct", "%", 60),
+    COLUMNS = (("check", "\u2610", 36), ("file", "File", 280), ("state", "Status", 100), ("pct", "%", 60),
                ("got", "Downloaded", 150), ("speed", "Speed", 90), ("left", "Time left", 90))
 
     def __init__(self, root):
         self.root = root
         self.tasks = {}    # id -> status dict
+        self.checked = set()
         self.samples = {}  # id -> [(updated, received)] for the speed average
         root.title("IDMAN Open")
         root.geometry("820x480")
@@ -49,7 +68,15 @@ class Window:
         for key, title, width in self.COLUMNS:
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width, stretch=(key == "file"))
+        self.tree.heading("check", command=self.check_all)
+        self.tree.column("check", anchor="center")
+        self.tree.bind("<Button-1>", self.on_click)
         self.tree.pack(fill="both", expand=True, padx=8, pady=8)
+        row = ttk.Frame(root)
+        row.pack(fill="x", padx=8, pady=(0, 6))
+        ttk.Button(row, text="Select all / none", command=self.check_all).pack(side="left")
+        self.delete_button = ttk.Button(row, text="Delete selected", command=self.delete_checked, state="disabled")
+        self.delete_button.pack(side="left", padx=8)
         self.info = ttk.Label(root, text="No downloads yet", anchor="w")
         self.info.pack(fill="x", padx=8)
         self.bar = ttk.Progressbar(root, maximum=100)
@@ -66,6 +93,68 @@ class Window:
         ttk.Button(buttons, text="Open download folder", command=self.open_folder).pack(side="right")
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
+
+    def on_click(self, event):
+        if self.tree.identify_region(event.x, event.y) != "cell" or self.tree.identify_column(event.x) != "#1":
+            return None
+        key = self.tree.identify_row(event.y)
+        if key:
+            self.checked ^= {key}
+            self.draw_checks()
+        return "break"
+
+    def check_all(self):
+        keys = set(self.tree.get_children())
+        self.checked = set() if keys <= self.checked else keys
+        self.draw_checks()
+
+    def draw_checks(self):
+        keys = self.tree.get_children()
+        for key in keys:
+            self.tree.set(key, "check", "\u2611" if key in self.checked else "\u2610")
+        self.tree.heading("check", text="\u2611" if keys and set(keys) <= self.checked else "\u2610")
+        count = len(self.checked)
+        self.delete_button.configure(text=f"Delete selected ({count})" if count else "Delete selected",
+                                     state="normal" if count else "disabled")
+
+    def delete_checked(self):
+        finished = [k for k in self.checked if self.tasks[k]["shown"] not in ACTIVE]
+        busy = len(self.checked) - len(finished)
+        note = f"\n\n{busy} still downloading: cancel first. They will stay in the list." if busy else ""
+        if not finished:
+            messagebox.showinfo("IDMAN Open", "Cancel a download before deleting it.", parent=self.root)
+            return
+        answer = messagebox.askyesnocancel(
+            "IDMAN Open", f"Remove {len(finished)} item(s) from the list.\n\n"
+            "Also move the downloaded files to the Recycle Bin?\n"
+            "Yes: list and files.  No: list only." + note, parent=self.root)
+        if answer is not None:
+            self.remove(finished, answer)
+
+    def remove(self, keys, with_files):
+        # Never touch a file that an item staying in the list also points to.
+        kept = {d.get("path") for k, d in self.tasks.items() if k not in keys}
+        failed = []
+        for key in keys:
+            data = self.tasks[key]
+            path = Path(data["path"]) if data.get("path") else None
+            if with_files and data["state"] == "done" and path and data["path"] not in kept and path.is_file():
+                if path.resolve().parent != DOWNLOAD_DIR.resolve() or not recycle(path):
+                    failed.append(data["name"])
+                    continue  # keep the entry so the file is not forgotten
+            try:
+                for suffix in (".json", ".control", ".tmp", ".ctmp"):
+                    (STATUS_DIR / f"{key}{suffix}").unlink(missing_ok=True)
+            except OSError:
+                failed.append(data["name"])
+                continue
+            del self.tasks[key]
+            self.samples.pop(key, None)
+            self.checked.discard(key)
+            self.tree.delete(key)
+        self.draw_checks()
+        if failed:
+            messagebox.showwarning("IDMAN Open", "Could not delete:\n" + "\n".join(failed[:10]), parent=self.root)
 
     def open_folder(self):
         if hasattr(os, "startfile"):
@@ -124,7 +213,7 @@ class Window:
             speed = self.speed(key, data) if state == "downloading" else 0
             pct = 100 if state == "done" else (100 * got / total if total else 0)
             data["pct"] = pct
-            row = (data["name"], LABELS.get(state, state), f"{pct:.0f}%" if total or state == "done" else "",
+            row = ("\u2611" if key in self.checked else "\u2610", data["name"], LABELS.get(state, state), f"{pct:.0f}%" if total or state == "done" else "",
                    f"{size_text(got)} / {size_text(total)}" if total else size_text(got),
                    f"{size_text(speed)}/s" if speed else "",
                    time_text((total - got) / speed) if speed and total else "")
@@ -133,6 +222,7 @@ class Window:
             else:
                 self.tree.insert("", 0, iid=key, values=row)
                 self.tree.selection_set(key)
+        self.draw_checks()
         self.show_selected()
         self.root.after(500, self.refresh)
 
@@ -166,12 +256,6 @@ def main():
         lock.bind(("127.0.0.1", LOCK_PORT))
     except OSError:
         return  # a window is already open
-    for old in STATUS_DIR.glob("*.json"):
-        try:
-            if time.time() - old.stat().st_mtime > 3600:
-                old.unlink()
-        except OSError:
-            pass
     root = tk.Tk()
     Window(root)
     root.mainloop()
