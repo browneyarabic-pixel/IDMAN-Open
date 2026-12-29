@@ -52,6 +52,12 @@ $installedHost = Join-Path $installDir 'idman_host.py'
 Copy-Item -Force $hostPy $installedHost
 Copy-Item -Force (Join-Path $root 'host\idman_gui.py') (Join-Path $installDir 'idman_gui.py')
 
+# Start menu entry, to open the window without a browser download.
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'IDMAN Open.lnk'))
+$shortcut.TargetPath = Join-Path (Split-Path -Parent $PythonExe) 'pythonw.exe'
+$shortcut.Arguments = "`"$(Join-Path $installDir 'idman_gui.py')`""
+$shortcut.Save()
+
 $launcher = Join-Path $installDir 'idman-host.cmd'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($launcher, "@echo off`r`n`"$PythonExe`" `"$installedHost`" %*`r`n", $utf8NoBom)

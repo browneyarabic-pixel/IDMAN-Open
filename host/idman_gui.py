@@ -7,6 +7,8 @@ closing or crashing this window never affects a download.
 import json
 import os
 import socket
+import subprocess
+import sys
 import time
 import tkinter as tk
 from pathlib import Path
@@ -74,6 +76,7 @@ class Window:
         self.tree.pack(fill="both", expand=True, padx=8, pady=8)
         row = ttk.Frame(root)
         row.pack(fill="x", padx=8, pady=(0, 6))
+        ttk.Button(row, text="Add URL", command=self.add_url).pack(side="right")
         ttk.Button(row, text="Select all / none", command=self.check_all).pack(side="left")
         self.delete_button = ttk.Button(row, text="Delete selected", command=self.delete_checked, state="disabled")
         self.delete_button.pack(side="left", padx=8)
@@ -93,6 +96,45 @@ class Window:
         ttk.Button(buttons, text="Open download folder", command=self.open_folder).pack(side="right")
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
+
+    def add_url(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Add URL")
+        dialog.transient(self.root)
+        ttk.Label(dialog, text="Download link (http or https):").pack(anchor="w", padx=10, pady=(10, 4))
+        entry = ttk.Entry(dialog, width=80)
+        entry.pack(fill="x", padx=10)
+        try:
+            clip = self.root.clipboard_get().strip()
+            if clip.lower().startswith(("http://", "https://")):
+                entry.insert(0, clip)
+                entry.select_range(0, "end")
+        except tk.TclError:
+            pass  # empty clipboard
+
+        def submit(_event=None):
+            url = entry.get().strip()
+            if not url.lower().startswith(("http://", "https://")):
+                messagebox.showerror("IDMAN Open", "The link must start with http:// or https://", parent=dialog)
+                return
+            dialog.destroy()
+            self.start_url(url)
+
+        buttons = ttk.Frame(dialog)
+        buttons.pack(anchor="e", padx=10, pady=10)
+        ttk.Button(buttons, text="Download", command=submit).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="left")
+        entry.bind("<Return>", submit)
+        entry.focus_set()
+
+    def start_url(self, url):
+        host = Path(__file__).with_name("idman_host.py")
+        try:
+            subprocess.Popen([sys.executable, str(host), "--url", url], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+        except OSError as e:
+            messagebox.showerror("IDMAN Open", f"Could not start the download: {e}", parent=self.root)
 
     def on_click(self, event):
         if self.tree.identify_region(event.x, event.y) != "cell" or self.tree.identify_column(event.x) != "#1":

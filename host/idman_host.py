@@ -424,7 +424,17 @@ def download_task(payload: dict) -> None:
                 pass
 
 
+def download_url(url: str) -> int:
+    """Download a link typed into the window (no browser, so no cookies)."""
+    if not re.match(r"https?://", url, re.I):
+        return 1
+    download_task({"taskId": f"url-{time.time_ns()}", "url": url})
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--url":
+        return download_url(sys.argv[2])
     workers: list[threading.Thread] = []
     log(f"host started (pid={os.getpid()})")
     while True:
