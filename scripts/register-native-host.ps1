@@ -51,11 +51,14 @@ New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 $installedHost = Join-Path $installDir 'idman_host.py'
 Copy-Item -Force $hostPy $installedHost
 Copy-Item -Force (Join-Path $root 'host\idman_gui.py') (Join-Path $installDir 'idman_gui.py')
+Copy-Item -Force (Join-Path $root 'host\idman.ico') (Join-Path $installDir 'idman.ico')
+Copy-Item -Force -Recurse (Join-Path $root 'host\sv_ttk') $installDir
 
 # Start menu entry, to open the window without a browser download.
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'IDMAN Open.lnk'))
 $shortcut.TargetPath = Join-Path (Split-Path -Parent $PythonExe) 'pythonw.exe'
 $shortcut.Arguments = "`"$(Join-Path $installDir 'idman_gui.py')`""
+$shortcut.IconLocation = Join-Path $installDir 'idman.ico'
 $shortcut.Save()
 
 $launcher = Join-Path $installDir 'idman-host.cmd'

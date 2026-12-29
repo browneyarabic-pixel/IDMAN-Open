@@ -55,51 +55,262 @@ def time_text(seconds):
     return f"{h} h {m} min" if h else f"{m} min {s} s" if m else f"{s} s"
 
 
+def apply_look(root):
+    """Light theme and icon. Cosmetic only: the window must open without them."""
+    here = Path(__file__).resolve().parent
+    try:
+        root.iconbitmap(default=str(here / "idman.ico"))  # also used by dialogs
+    except tk.TclError:
+        pass  # .ico is Windows-only
+    try:
+        sys.path.insert(0, str(here))
+        import sv_ttk
+        sv_ttk.set_theme("light", root)
+        root.configure(bg=str(ttk.Style(root).lookup(".", "background")) or root.cget("bg"))
+    except (ImportError, tk.TclError):
+        pass
+
+
 class Window:
-    COLUMNS = (("check", "\u2610", 36), ("file", "File", 280), ("state", "Status", 100), ("pct", "%", 60),
-               ("got", "Downloaded", 150), ("speed", "Speed", 90), ("left", "Time left", 90))
+    """Card list drawn on a canvas: a dark header, one card per download."""
+
+    NAVY, BLUE, INK, MUTED, PAGE, LINE = "#10233f", "#1677ff", "#182333", "#728096", "#eef2f7", "#dde4ee"
+    STATE_COLORS = {"downloading": "#1677ff", "starting": "#1677ff", "merging": "#7b61ff", "paused": "#e8920c",
+                    "done": "#1f9d61", "error": "#d9443f", "cancelled": "#8a95a5", "stopped": "#8a95a5"}
+    KINDS = (("#7b61ff", "iso img"), ("#e8920c", "zip rar 7z gz xz"), ("#d9443f", "pdf"),
+             ("#1f9d61", "mp4 mkv avi mov mp3 flac"), ("#1677ff", "exe msi apk"))
 
     def __init__(self, root):
         self.root = root
-        self.tasks = {}    # id -> status dict
-        self.checked = set()
-        self.samples = {}  # id -> [(updated, received)] for the speed average
+        self.tasks, self.samples, self.checked, self.hits = {}, {}, set(), []
         root.title("IDMAN Open")
-        root.geometry("820x480")
-        self.tree = ttk.Treeview(root, columns=[c[0] for c in self.COLUMNS], show="headings", height=6)
-        for key, title, width in self.COLUMNS:
-            self.tree.heading(key, text=title)
-            self.tree.column(key, width=width, stretch=(key == "file"))
-        self.tree.heading("check", command=self.check_all)
-        self.tree.column("check", anchor="center")
-        self.tree.bind("<Button-1>", self.on_click)
-        self.tree.pack(fill="both", expand=True, padx=8, pady=8)
-        row = ttk.Frame(root)
-        row.pack(fill="x", padx=8, pady=(0, 6))
-        ttk.Button(row, text="Add URL", command=self.add_url).pack(side="right")
-        ttk.Button(row, text="Select all / none", command=self.check_all).pack(side="left")
-        self.delete_button = ttk.Button(row, text="Delete selected", command=self.delete_checked, state="disabled")
-        self.delete_button.pack(side="left", padx=8)
-        self.info = ttk.Label(root, text="No downloads yet", anchor="w")
-        self.info.pack(fill="x", padx=8)
-        self.bar = ttk.Progressbar(root, maximum=100)
-        self.bar.pack(fill="x", padx=8, pady=4)
-        ttk.Label(root, text="Connections").pack(anchor="w", padx=8)
-        self.parts = tk.Canvas(root, height=112, highlightthickness=0)
-        self.parts.pack(fill="x", padx=8)
-        buttons = ttk.Frame(root)
-        buttons.pack(fill="x", padx=8, pady=8)
-        self.pause_button = ttk.Button(buttons, text="Pause", command=self.toggle_pause)
-        self.pause_button.pack(side="left")
-        self.cancel_button = ttk.Button(buttons, text="Cancel", command=self.cancel)
-        self.cancel_button.pack(side="left", padx=8)
-        ttk.Button(buttons, text="Open download folder", command=self.open_folder).pack(side="right")
+        apply_look(root)
+        root.geometry("860x640")
+        root.minsize(720, 420)
+        root.configure(bg=self.PAGE)
+        self.head = tk.Canvas(root, height=136, bg=self.PAGE, highlightthickness=0)
+        self.head.pack(fill="x")
+        bar = ttk.Scrollbar(root, orient="vertical")
+        bar.pack(side="right", fill="y")
+        self.body = tk.Canvas(root, bg=self.PAGE, highlightthickness=0, yscrollcommand=bar.set,
+                              yscrollincrement=20)
+        self.body.pack(side="left", fill="both", expand=True)
+        bar.configure(command=self.body.yview)
+        for canvas in (self.head, self.body):
+            canvas.bind("<Button-1>", self.on_click)
+            canvas.bind("<Motion>", self.on_move)
+        self.body.bind("<Configure>", lambda _e: self.draw())
+        root.bind("<MouseWheel>", lambda e: self.scroll(-e.delta // 40))
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
+
+    # ---- input ----
+    def scroll(self, units):
+        if self.body.bbox("all") and self.body.bbox("all")[3] > self.body.winfo_height():
+            self.body.yview_scroll(units, "units")
+
+    def hit(self, event):
+        x, y = event.widget.canvasx(event.x), event.widget.canvasy(event.y)
+        for canvas, x0, y0, x1, y1, action in reversed(self.hits):
+            if canvas is event.widget and x0 <= x <= x1 and y0 <= y <= y1:
+                return action
+        return None
+
+    def on_click(self, event):
+        action = self.hit(event)
+        if action:
+            action()
+            self.draw()
+
+    def on_move(self, event):
+        event.widget.configure(cursor="hand2" if self.hit(event) else "")
+
+    def toggle(self, key):
+        self.checked ^= {key}
+
+    def check_all(self):
+        self.checked = set() if set(self.tasks) <= self.checked else set(self.tasks)
+
+    # ---- drawing ----
+    def box(self, c, x0, y0, x1, y1, r, fill, outline=""):
+        r = min(r, (x1 - x0) / 2, (y1 - y0) / 2)
+        points = (x0 + r, y0, x0 + r, y0, x1 - r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y0 + r,
+                  x1, y1 - r, x1, y1 - r, x1, y1, x1 - r, y1, x1 - r, y1, x0 + r, y1, x0 + r, y1,
+                  x0, y1, x0, y1 - r, x0, y1 - r, x0, y0 + r, x0, y0 + r, x0, y0)
+        c.create_polygon(points, smooth=True, fill=fill, outline=outline)
+
+    def text(self, c, x, y, value, size=13, color=None, bold=False, anchor="w"):
+        font = ("Segoe UI", -size, "bold") if bold else ("Segoe UI", -size)
+        return c.create_text(x, y, text=value, fill=color or self.INK, font=font, anchor=anchor)
+
+    def button(self, c, x, y, width, label, action, fill="#ffffff", color=None, height=30):
+        self.box(c, x, y, x + width, y + height, 9, fill, "" if fill != "#ffffff" else self.LINE)
+        self.text(c, x + width / 2, y + height / 2, label, 13, color or self.INK, True, "center")
+        if action:
+            self.hits.append((c, x, y, x + width, y + height, action))
+
+    def checkbox(self, c, x, y, on, action):
+        self.box(c, x, y, x + 20, y + 20, 5, self.BLUE if on else "#ffffff", self.BLUE if on else "#b7c2d0")
+        if on:
+            c.create_line(x + 5, y + 10, x + 9, y + 14, x + 15, y + 6, fill="#ffffff", width=2)
+        self.hits.append((c, x - 6, y - 6, x + 26, y + 26, action))
+
+    def draw_header(self, width):
+        c = self.head
+        c.create_rectangle(0, 0, width, 84, fill=self.NAVY, width=0)
+        self.box(c, 20, 18, 68, 66, 12, self.BLUE)  # the logo: an arrow over four parts
+        c.create_rectangle(41, 27, 47, 42, fill="#ffffff", width=0)
+        c.create_polygon(34, 40, 54, 40, 44, 51, fill="#ffffff")
+        for i in range(4):
+            c.create_rectangle(29 + i * 8, 55, 35 + i * 8, 59, fill="#6ccb5f", width=0)
+        running = [d for d in self.tasks.values() if d["shown"] in ACTIVE]
+        total = sum(d["rate"] for d in running)
+        self.text(c, 82, 33, "IDMAN Open", 21, "#ffffff", True)
+        self.text(c, 82, 56, f"{len(running)} active  \u2022  {size_text(total)}/s", 13, "#a9bddb")
+        self.button(c, width - 140, 25, 120, "+  Add URL", self.add_url, self.BLUE, "#ffffff", 36)
+
+        self.checkbox(c, 34, 100, bool(self.tasks) and set(self.tasks) <= self.checked, self.check_all)
+        self.text(c, 64, 110, f"{len(self.checked)} selected" if self.checked else "Select all", 13, self.MUTED)
+        self.hits.append((c, 56, 96, 160, 124, self.check_all))
+        if self.checked:
+            self.button(c, 170, 95, 86, "Delete", self.delete_checked, "#fdecec", "#c2332e")
+        self.button(c, width - 140, 95, 120, "Open folder", self.open_folder)
+
+    def draw_card(self, key, data, y, width):
+        c, state = self.body, data["shown"]
+        color, live = self.STATE_COLORS.get(state, self.MUTED), state in ACTIVE
+        parts = data.get("parts", [])
+        height = 132 if live and parts else 108
+        self.box(c, 20, y, width - 20, y + height, 14, "#ffffff", self.BLUE if key in self.checked else self.LINE)
+        self.checkbox(c, 34, y + 22, key in self.checked, lambda: self.toggle(key))
+        ext = Path(data["name"]).suffix[1:].lower()
+        badge = next((col for col, names in self.KINDS if ext in names.split()), "#8a95a5")
+        self.box(c, 68, y + 14, 112, y + 58, 10, badge)
+        self.text(c, 90, y + 36, ext[:4].upper() or "FILE", 11, "#ffffff", True, "center")
+
+        right = width - 36
+        if state in ("downloading", "paused"):
+            self.button(c, right - 76, y + 14, 76, "Cancel", lambda: self.cancel(key))
+            self.button(c, right - 164, y + 14, 80, "Resume" if state == "paused" else "Pause",
+                        lambda: self.toggle_pause(key))
+            right -= 176
+        elif state == "starting":
+            self.button(c, right - 76, y + 14, 76, "Cancel", lambda: self.cancel(key))
+            right -= 88
+        name = self.text(c, 126, y + 24, data["name"], 15, bold=True)
+        value = data["name"]
+        while c.bbox(name)[2] > right - 8 and len(value) > 8:  # shorten long names
+            value = value[:-4]
+            c.itemconfigure(name, text=value + "\u2026")
+        status = LABELS.get(state, state)
+        self.box(c, 126, y + 40, 138 + len(status) * 7, y + 60, 10, color)
+        self.text(c, (264 + len(status) * 7) / 2, y + 50, status, 11, "#ffffff", True, "center")
+
+        info = f"{size_text(data['received'])} of {size_text(data['total'])}" if data["total"] else size_text(data["received"])
+        if data["rate"]:
+            info += f"   \u2022   {size_text(data['rate'])}/s"
+            if data["total"]:
+                info += f"   \u2022   {time_text((data['total'] - data['received']) / data['rate'])} left"
+        if state == "error":
+            info = str(data.get("error") or "")[:70]
+        self.text(c, 148 + len(status) * 7, y + 50, info, 12, self.MUTED)
+        self.text(c, width - 36, y + 80, f"{data['pct']:.0f}%", 17, color, True, "e")
+
+        # One segment per connection, each filling on its own.
+        x0, x1 = 34, width - 96
+        segments = [(done, size) for done, size in parts] or [(data["pct"], 100)]
+        if state == "done":
+            segments = [(1, 1)]
+        whole, x = sum(size for _, size in segments), x0
+        for i, (done, size) in enumerate(segments):
+            span = (x1 - x0) * size / whole
+            end = x + span - (4 if i < len(segments) - 1 else 0)
+            ratio = min(1, done / size) if size else 0
+            self.box(c, x, y + 74, end, y + 86, 6, "#e6ebf2")
+            if ratio > 0:
+                self.box(c, x, y + 74, x + max(8, (end - x) * ratio), y + 86, 6, color)
+            if live and parts:
+                self.text(c, (x + end) / 2, y + 102, f"Part {i + 1}  \u2022  {ratio * 100:.0f}%", 11,
+                          self.MUTED, anchor="center")
+            x += span
+        return height
+
+    def draw(self):
+        width = max(self.body.winfo_width(), 700)
+        full = max(self.head.winfo_width(), width)
+        self.head.delete("all")
+        self.body.delete("all")
+        self.hits = []
+        self.draw_header(full)
+        y = 4
+        for key in sorted(self.tasks, key=lambda k: self.tasks[k]["first"], reverse=True):
+            y += self.draw_card(key, self.tasks[key], y, width) + 12
+        if not self.tasks:
+            self.text(self.body, width / 2, 110, "No downloads yet", 19, self.MUTED, True, "center")
+            self.text(self.body, width / 2, 142, "Press \u201c+ Add URL\u201d or download a file in your browser.",
+                      13, self.MUTED, anchor="center")
+        self.body.configure(scrollregion=(0, 0, width, max(y, self.body.winfo_height())))
+
+    # ---- data ----
+    def refresh(self):
+        for path in STATUS_DIR.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue  # being replaced right now: try again next tick
+            old = self.tasks.get(path.stem)
+            data["first"] = old["first"] if old else data["updated"]
+            self.tasks[path.stem] = data
+        for key, data in self.tasks.items():
+            state, got, total = data["state"], data["received"], data["total"]
+            if state in ACTIVE and time.time() - data["updated"] > STALE_AFTER:
+                state = "stopped"
+            data["shown"] = state
+            if state != "downloading":
+                self.samples.pop(key, None)  # no stale average after a pause
+            data["rate"] = self.speed(key, data) if state == "downloading" else 0
+            data["pct"] = 100 if state == "done" else (100 * got / total if total else 0)
+        self.draw()
+        self.root.after(500, self.refresh)
+
+    def toggle_pause(self, key):
+        self.send(key, "resume" if self.tasks[key]["shown"] == "paused" else "pause")
+
+    def cancel(self, key):
+        if messagebox.askyesno("IDMAN Open", f"Cancel {self.tasks[key]['name']}?", parent=self.root):
+            self.send(key, "cancel")
+
+    def open_folder(self):
+        if hasattr(os, "startfile"):
+            os.startfile(DOWNLOAD_DIR)
+
+    def speed(self, key, data):
+        history = self.samples.setdefault(key, [])
+        if not history or history[-1][0] != data["updated"]:
+            history.append((data["updated"], data["received"]))
+        del history[:-8]  # about 4 seconds
+        span = history[-1][0] - history[0][0]
+        return (history[-1][1] - history[0][1]) / span if span > 0 else 0
+
+    def send(self, key, command):
+        try:
+            tmp = STATUS_DIR / f"{key}.ctmp"
+            tmp.write_text(command, encoding="utf-8")
+            os.replace(tmp, STATUS_DIR / f"{key}.control")
+        except OSError:
+            pass  # the button stays as it was; the user can click again
+
+    def close(self):
+        # Without the window there is no way to resume, so do not leave tasks paused.
+        for key, data in self.tasks.items():
+            if data["shown"] == "paused":
+                self.send(key, "resume")
+        self.root.destroy()
 
     def add_url(self):
         dialog = tk.Toplevel(self.root)
         dialog.title("Add URL")
+        dialog.configure(bg=self.root.cget("bg"))
         dialog.transient(self.root)
         ttk.Label(dialog, text="Download link (http or https):").pack(anchor="w", padx=10, pady=(10, 4))
         entry = ttk.Entry(dialog, width=80)
@@ -136,29 +347,6 @@ class Window:
         except OSError as e:
             messagebox.showerror("IDMAN Open", f"Could not start the download: {e}", parent=self.root)
 
-    def on_click(self, event):
-        if self.tree.identify_region(event.x, event.y) != "cell" or self.tree.identify_column(event.x) != "#1":
-            return None
-        key = self.tree.identify_row(event.y)
-        if key:
-            self.checked ^= {key}
-            self.draw_checks()
-        return "break"
-
-    def check_all(self):
-        keys = set(self.tree.get_children())
-        self.checked = set() if keys <= self.checked else keys
-        self.draw_checks()
-
-    def draw_checks(self):
-        keys = self.tree.get_children()
-        for key in keys:
-            self.tree.set(key, "check", "\u2611" if key in self.checked else "\u2610")
-        self.tree.heading("check", text="\u2611" if keys and set(keys) <= self.checked else "\u2610")
-        count = len(self.checked)
-        self.delete_button.configure(text=f"Delete selected ({count})" if count else "Delete selected",
-                                     state="normal" if count else "disabled")
-
     def delete_checked(self):
         finished = [k for k in self.checked if self.tasks[k]["shown"] not in ACTIVE]
         busy = len(self.checked) - len(finished)
@@ -193,106 +381,15 @@ class Window:
             del self.tasks[key]
             self.samples.pop(key, None)
             self.checked.discard(key)
-            self.tree.delete(key)
-        self.draw_checks()
+        self.draw()
         if failed:
             messagebox.showwarning("IDMAN Open", "Could not delete:\n" + "\n".join(failed[:10]), parent=self.root)
 
-    def open_folder(self):
-        if hasattr(os, "startfile"):
-            os.startfile(DOWNLOAD_DIR)
-
-    def send(self, key, command):
-        try:
-            tmp = STATUS_DIR / f"{key}.ctmp"
-            tmp.write_text(command, encoding="utf-8")
-            os.replace(tmp, STATUS_DIR / f"{key}.control")
-        except OSError:
-            pass  # the button stays as it was; the user can click again
-
-    def selected(self):
-        keys = self.tree.selection()
-        return (keys[0], self.tasks[keys[0]]) if keys and keys[0] in self.tasks else (None, None)
-
-    def toggle_pause(self):
-        key, data = self.selected()
-        if key:
-            self.send(key, "resume" if data["shown"] == "paused" else "pause")
-
-    def cancel(self):
-        key, data = self.selected()
-        if key and messagebox.askyesno("IDMAN Open", f"Cancel {data['name']}?", parent=self.root):
-            self.send(key, "cancel")
-
-    def close(self):
-        # Without the window there is no way to resume, so do not leave tasks paused.
-        for key, data in self.tasks.items():
-            if data.get("shown") == "paused":
-                self.send(key, "resume")
-        self.root.destroy()
-
-    def speed(self, key, data):
-        history = self.samples.setdefault(key, [])
-        if not history or history[-1][0] != data["updated"]:
-            history.append((data["updated"], data["received"]))
-        del history[:-8]  # about 4 seconds
-        span = history[-1][0] - history[0][0]
-        return (history[-1][1] - history[0][1]) / span if span > 0 else 0
-
-    def refresh(self):
-        for path in sorted(STATUS_DIR.glob("*.json")):
-            try:
-                self.tasks[path.stem] = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                pass  # being replaced right now: try again next tick
-        for key, data in self.tasks.items():
-            state, got, total = data["state"], data["received"], data["total"]
-            if state in ACTIVE and time.time() - data["updated"] > STALE_AFTER:
-                state = "stopped"
-            data["shown"] = state
-            if state != "downloading":
-                self.samples.pop(key, None)  # no stale average after a pause
-            speed = self.speed(key, data) if state == "downloading" else 0
-            pct = 100 if state == "done" else (100 * got / total if total else 0)
-            data["pct"] = pct
-            row = ("\u2611" if key in self.checked else "\u2610", data["name"], LABELS.get(state, state), f"{pct:.0f}%" if total or state == "done" else "",
-                   f"{size_text(got)} / {size_text(total)}" if total else size_text(got),
-                   f"{size_text(speed)}/s" if speed else "",
-                   time_text((total - got) / speed) if speed and total else "")
-            if self.tree.exists(key):
-                self.tree.item(key, values=row)
-            else:
-                self.tree.insert("", 0, iid=key, values=row)
-                self.tree.selection_set(key)
-        self.draw_checks()
-        self.show_selected()
-        self.root.after(500, self.refresh)
-
-    def show_selected(self):
-        self.parts.delete("all")
-        key, data = self.selected()
-        state = data["shown"] if data else ""
-        self.pause_button.configure(text="Resume" if state == "paused" else "Pause",
-                                    state="normal" if state in ("downloading", "paused") else "disabled")
-        self.cancel_button.configure(state="normal" if state in ("starting", "downloading", "paused") else "disabled")
-        if not data:
-            return
-        detail = data.get("error") or data.get("path") or data["name"]
-        self.info.configure(text=f"{LABELS.get(state, '')}: {detail}"[:140])
-        self.bar["value"] = data["pct"]
-        width = self.parts.winfo_width()
-        left, right = 60, width - 220
-        for i, (done, size) in enumerate(data.get("parts", [])):
-            y = 4 + i * 27
-            ratio = min(1, done / size)
-            self.parts.create_text(0, y + 9, anchor="w", text=f"Part {i + 1}")
-            self.parts.create_rectangle(left, y, right, y + 18, fill="#d9d9d9", width=0)
-            self.parts.create_rectangle(left, y, left + (right - left) * ratio, y + 18, fill="#2e8b57", width=0)
-            self.parts.create_text(width - 2, y + 9, anchor="e",
-                                   text=f"{ratio * 100:.0f}%   {size_text(done)} / {size_text(size)}")
-
 
 def main():
+    if os.name == "nt":  # own taskbar icon instead of Python's
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("IDMANOpen.Window")
     lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         lock.bind(("127.0.0.1", LOCK_PORT))
