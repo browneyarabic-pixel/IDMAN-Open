@@ -25,3 +25,6 @@ Thumbs.db
 Desktop.ini
 .vscode/
 .idea/
+
+# Local state (may hold links and cookies)
+*.db
