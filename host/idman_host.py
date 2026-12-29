@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -132,7 +133,85 @@ def make_request(url: str, headers: dict, range_header: str | None = None):
     return urllib.request.Request(url, headers=h, method="GET")
 
 
-def stream_range(url, headers, start, end, sink_path: Path, task_id, counter, total):
+STATUS_DIR = LOG_DIR / "status"
+
+
+def open_window() -> None:
+    """Start the progress window (it exits at once if one is already open)."""
+    gui = Path(__file__).with_name("idman_gui.py")
+    if os.environ.get("IDMAN_NO_GUI") or not gui.exists():
+        return
+    exe = Path(sys.executable).with_name("pythonw.exe")
+    args = [str(exe if exe.exists() else sys.executable), str(gui)]
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+    # Try to outlive this host; some job objects forbid breaking away.
+    for f in (flags | breakaway, flags):
+        try:
+            subprocess.Popen(args, creationflags=f, **quiet)
+            return
+        except OSError as e:
+            log(f"could not open the progress window: {e}")
+
+
+def write_status(key: str, data: dict) -> None:
+    """Publish progress for the window. Must never break a download."""
+    try:
+        STATUS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = STATUS_DIR / f"{key}.tmp"
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        for _ in range(5):
+            try:
+                os.replace(tmp, STATUS_DIR / f"{key}.json")
+                return
+            except PermissionError:  # the window is reading it (Windows)
+                time.sleep(0.05)
+    except Exception as e:
+        log(f"status write failed: {e}")
+
+
+class Cancelled(Exception):
+    pass
+
+
+_port_closed = threading.Event()  # set when the browser closes stdin
+
+
+class Control:
+    """Pause/cancel requests written by the window to <task>.control."""
+
+    def __init__(self, key: str):
+        self.path = STATUS_DIR / f"{key}.control"
+        self.paused = False
+        self.cancelled = threading.Event()
+        self.path.unlink(missing_ok=True)
+
+    def poll(self) -> None:
+        try:
+            command = self.path.read_text(encoding="utf-8").strip()
+        except OSError:
+            command = ""
+        if command == "cancel":
+            self.cancelled.set()
+        elif command in ("pause", "resume"):
+            self.paused = command == "pause"
+        # Nobody is left to resume a paused task once the browser is gone.
+        if self.paused and _port_closed.is_set():
+            self.cancelled.set()
+
+    def interrupted(self) -> bool:
+        return self.paused or self.cancelled.is_set()
+
+    def checkpoint(self) -> None:
+        """Block while paused; raise Cancelled if the task was cancelled."""
+        while self.paused and not self.cancelled.is_set():
+            time.sleep(0.2)
+        if self.cancelled.is_set():
+            raise Cancelled()
+
+
+def stream_range(url, headers, start, end, sink_path: Path, task_id, counter, total, ctl):
     """Download byte range [start, end] into sink; resume in-place on drops."""
     offset = start
     attempts = 0
@@ -140,6 +219,7 @@ def stream_range(url, headers, start, end, sink_path: Path, task_id, counter, to
     last_report = time.monotonic()
     with open(sink_path, "wb") as out:
         while offset <= end and attempts < max_attempts:
+            ctl.checkpoint()
             attempts += 1
             try:
                 req = make_request(url, headers, f"bytes={offset}-{end}")
@@ -153,6 +233,7 @@ def stream_range(url, headers, start, end, sink_path: Path, task_id, counter, to
                         out.write(chunk)
                         offset += len(chunk)
                         attempts = 0  # progress made: refill the retry budget
+                        counter["parts"][start] = offset - start
                         with counter["lock"]:
                             counter["received"] += len(chunk)
                             received = counter["received"]
@@ -161,6 +242,11 @@ def stream_range(url, headers, start, end, sink_path: Path, task_id, counter, to
                             last_report = now
                             write_message({"type": "progress", "taskId": task_id,
                                            "received": received, "total": total})
+                        if ctl.interrupted():
+                            break  # drop the connection; resume later from offset
+                if ctl.interrupted():
+                    attempts = 0
+                    continue
                 if offset <= end:
                     raise ConnectionError("connection closed before end of range")
                 break
@@ -169,7 +255,7 @@ def stream_range(url, headers, start, end, sink_path: Path, task_id, counter, to
                     f"[{task_id}] range {offset}-{end} attempt {attempts} failed: "
                     f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
                 )
-                time.sleep(min(8.0, 0.5 * (2 ** max(0, attempts - 1))))
+                ctl.cancelled.wait(min(8.0, 0.5 * (2 ** max(0, attempts - 1))))
     if offset <= end:
         raise RuntimeError(f"incomplete range {start}-{end}: stopped at {offset}")
     return sink_path
@@ -185,6 +271,29 @@ def download_task(payload: dict) -> None:
     }
     work = None
     tmp_final = None
+    key = re.sub(r"[^A-Za-z0-9_.-]", "_", str(task_id))
+    counter = {"received": 0, "lock": threading.Lock(), "parts": {}}
+    status = {"name": sanitize_filename(payload.get("filename") or ""), "state": "starting",
+              "total": 0, "sizes": {}}
+    ctl = Control(key)
+    finished = threading.Event()
+
+    def publish():
+        parts = [[counter["parts"].get(s, 0), size] for s, size in sorted(status["sizes"].items())]
+        write_status(key, {"name": status["name"],
+                           "state": "paused" if ctl.paused and status["state"] == "downloading" else status["state"], "total": status["total"],
+                           "received": counter["received"], "parts": parts, "updated": time.time(),
+                           "path": status.get("path"), "error": status.get("error")})
+
+    def heartbeat():
+        while not finished.wait(0.5):
+            ctl.poll()
+            publish()
+
+    publish()
+    ticker = threading.Thread(target=heartbeat, daemon=True)
+    ticker.start()
+    open_window()
     # Acknowledge immediately: the caller cancels the browser's own copy on
     # "accepted", so it must not wait for the network probe.
     write_message({"type": "accepted", "taskId": task_id})
@@ -218,10 +327,11 @@ def download_task(payload: dict) -> None:
         if probe_resp is not None:
             probe_resp.close()
 
+        ctl.checkpoint()
         dest = unique_path(DOWNLOAD_DIR, filename)
         safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", str(task_id))
         tmp_final = dest.with_name(f"{dest.name}.{safe_task}.part")
-        counter = {"received": 0, "lock": threading.Lock()}
+        status.update(name=dest.name, state="downloading", total=total or 0)
         log(f"[{task_id}] probe done in {time.monotonic() - probe_t0:.2f}s, total={total}")
 
         if total and total > 1024 * 1024:
@@ -231,10 +341,12 @@ def download_task(payload: dict) -> None:
             work = DOWNLOAD_DIR / ".idman" / f"{safe_task}-{int(time.time())}"
             work.mkdir(parents=True, exist_ok=True)
             threads, errors = [], []
+            for s in range(0, total, part_size):
+                status["sizes"][s] = min(part_size, total - s)
 
             def worker(i, s, e):
                 try:
-                    stream_range(url, headers, s, e, work / f"part{i}", task_id, counter, total)
+                    stream_range(url, headers, s, e, work / f"part{i}", task_id, counter, total, ctl)
                 except Exception as ex:
                     errors.append(str(ex))
 
@@ -246,8 +358,11 @@ def download_task(payload: dict) -> None:
                 threads.append(t); t.start()
             for t in threads:
                 t.join()
+            if ctl.cancelled.is_set():
+                raise Cancelled()
             if errors:
                 raise RuntimeError("; ".join(errors))
+            status["state"] = "merging"
             with open(tmp_final, "wb") as out:
                 for i in range(len(threads)):
                     with open(work / f"part{i}", "rb") as pf:
@@ -260,9 +375,11 @@ def download_task(payload: dict) -> None:
                 if total is None:
                     cl = resp.headers.get("Content-Length")
                     total = int(cl) if cl and cl.isdigit() else 0
+                status["total"] = total or 0
                 last_report = time.monotonic()
                 with open(tmp_final, "wb") as out:
                     while (chunk := resp.read(CHUNK)):
+                        ctl.checkpoint()  # no Range here: keep the connection
                         out.write(chunk)
                         with counter["lock"]:
                             counter["received"] += len(chunk)
@@ -272,18 +389,31 @@ def download_task(payload: dict) -> None:
                             last_report = now
                             write_message({"type": "progress", "taskId": task_id,
                                            "received": received, "total": total or 0})
+            if total and counter["received"] < total:
+                raise RuntimeError("connection closed before the file was complete")
 
         dest_final = unique_path(DOWNLOAD_DIR, dest.name)
         os.replace(tmp_final, dest_final)
         tmp_final = None  # moved: nothing to clean up
         log(f"[{task_id}] done -> {dest_final}")
+        status.update(state="done", path=str(dest_final), name=dest_final.name)
         write_message({"type": "done", "taskId": task_id, "path": str(dest_final),
                        "received": counter["received"], "total": total or 0})
+    except Cancelled:
+        log(f"[{task_id}] cancelled by the user")
+        status.update(state="cancelled")
+        # "done" makes the extension drop its paused copy instead of resuming it.
+        write_message({"type": "done", "taskId": task_id, "cancelled": True})
     except Exception as e:
         msg = f"{type(e).__name__}: {e}" if not isinstance(e, RuntimeError) else str(e)
         log(f"[{task_id}] FAILED: {msg}\n{traceback.format_exc()}")
+        status.update(state="error", error=msg)
         write_message({"type": "error", "taskId": task_id, "error": msg})
     finally:
+        finished.set()
+        ticker.join()
+        publish()  # final state
+        ctl.path.unlink(missing_ok=True)
         # Parts are not resumable across tasks yet: drop the scratch data.
         if work is not None:
             shutil.rmtree(work, ignore_errors=True)
@@ -312,6 +442,7 @@ def main() -> int:
             workers.append(t)
         elif msg.get("type") == "ping":
             write_message({"type": "pong"})
+    _port_closed.set()
     for t in workers:
         t.join()
     log("host exiting")

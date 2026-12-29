@@ -50,6 +50,7 @@ New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 # path with non-ASCII characters (e.g. "Projet par défaut") gets mangled by cmd.exe.
 $installedHost = Join-Path $installDir 'idman_host.py'
 Copy-Item -Force $hostPy $installedHost
+Copy-Item -Force (Join-Path $root 'host\idman_gui.py') (Join-Path $installDir 'idman_gui.py')
 
 $launcher = Join-Path $installDir 'idman-host.cmd'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
